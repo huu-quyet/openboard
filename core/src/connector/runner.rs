@@ -204,7 +204,7 @@ impl Connectors {
                 Ok((true, line)) => match serde_json::from_str::<Value>(&line) {
                     Ok(message @ Value::Object(_)) => {
                         read_message(&message, &mut outcome);
-                        on_line(&message);
+                        on_line(&log.masked_message(&message));
                         if message.get("error").is_some() {
                             log.line(&line);
                         }
@@ -252,6 +252,7 @@ impl Connectors {
             log.line(&format!("question left out: {problem}"));
             outcome.question = None;
         }
+        log.mask_outcome(&mut outcome);
         log.line(&format!("--- exit {} ---", outcome.exit_code.map_or("none".into(), |code| code.to_string())));
         log.finish()?;
         if matches!(call, Call::Run | Call::Action { .. }) {
@@ -307,7 +308,8 @@ fn read_message(message: &Value, outcome: &mut Outcome) {
     }
 }
 
-/// A connector's log: lines appended with secrets masked, trimmed to its limit at the end.
+/// A connector's log: lines appended with secrets masked, trimmed to its limit at the end. The same
+/// masking covers what a run says outside the log, since `status.json` keeps it and the apps show it.
 struct Log {
     path: PathBuf,
     file: std::fs::File,
@@ -325,8 +327,36 @@ impl Log {
     }
 
     fn line(&mut self, line: &str) {
-        let masked = self.secrets.iter().fold(line.to_string(), |line, secret| line.replace(secret.as_str(), "••••"));
+        let masked = self.mask(line);
         let _ = writeln!(self.file, "{masked}");
+    }
+
+    fn mask(&self, text: &str) -> String {
+        self.secrets.iter().fold(text.to_string(), |text, secret| text.replace(secret.as_str(), "••••"))
+    }
+
+    /// A copy of a message with its `status`, `error`, and `message` texts masked.
+    fn masked_message(&self, message: &Value) -> Value {
+        let mut masked = message.clone();
+        for key in ["status", "error", "message"] {
+            if let Some(text) = message.get(key).and_then(Value::as_str) {
+                masked[key] = Value::String(self.mask(text));
+            }
+        }
+        masked
+    }
+
+    fn mask_outcome(&self, outcome: &mut Outcome) {
+        outcome.status = self.mask(&outcome.status);
+        outcome.error = self.mask(&outcome.error);
+        outcome.answer = outcome.answer.as_ref().map(|answer| self.masked_message(answer));
+        if let Some(question) = &mut outcome.question {
+            question.title = self.mask(&question.title);
+            question.message = self.mask(&question.message);
+            for choice in &mut question.choices {
+                choice.label = self.mask(&choice.label);
+            }
+        }
     }
 
     fn finish(self) -> Result<(), CoreError> {
@@ -377,6 +407,44 @@ fn helper_for(exe: &Path, windows: bool) -> PathBuf {
         exe.parent().and_then(Path::parent).map(|contents| contents.join("Helpers").join(name))
     };
     beside_app.filter(|path| path.is_file()).unwrap_or_else(|| exe.to_path_buf())
+}
+
+#[cfg(test)]
+mod masking_tests {
+    use super::*;
+    use crate::connector::tests::fixture;
+    use serde_json::json;
+
+    #[test]
+    fn a_secret_is_masked_in_what_a_run_shows_and_keeps() {
+        let manifest = json!({
+            "id": "leaky", "name": "Leaky", "version": "1.0.0",
+            "run": { "macos": "bin/run", "linux": "bin/run", "windows": "bin/run.cmd" },
+            "mode": "manual", "permissions": ["read"], "contract": 1,
+            "settings": [{ "key": "token", "label": "Token", "type": "secret", "required": true }]
+        });
+        let shell = "#!/bin/sh\ncat > /dev/null\necho '{\"status\": \"Using hunter22\"}'\n\
+                     echo '{\"error\": \"401 for hunter22\"}'\n";
+        let batch = "@echo off\r\necho {\"status\": \"Using hunter22\"}\r\necho {\"error\": \"401 for hunter22\"}\r\n";
+        let (source, connectors) = fixture(manifest, shell);
+        std::fs::write(source.join("bin/run.cmd"), batch).unwrap();
+        connectors.add(&source).unwrap();
+        connectors.set("leaky", "token", Some(json!("hunter22")), None).unwrap();
+        let setting = Setting {
+            helper: PathBuf::from("openboard"),
+            store_path: source.join("store.sqlite").to_string_lossy().into_owned(),
+            projects: vec![],
+        };
+
+        let mut lines = Vec::new();
+        let outcome =
+            connectors.call("leaky", &Call::Run, &setting, None, None, |line| lines.push(line.to_string())).unwrap();
+        let kept = connectors.get("leaky").unwrap().last_run.unwrap();
+
+        for text in [&outcome.status, &outcome.error, &kept.status, &kept.error, &lines.join("\n")] {
+            assert!(text.contains("••••") && !text.contains("hunter22"), "{text}");
+        }
+    }
 }
 
 #[cfg(test)]
